@@ -1,0 +1,100 @@
+name: Build ZeroClaw
+
+on:
+  # Check upstream every 6 hours
+  schedule:
+    - cron: '0 */6 * * *'
+  # Manual trigger
+  workflow_dispatch:
+
+jobs:
+  check-upstream:
+    runs-on: ubuntu-24.04
+    outputs:
+      should_build: ${{ steps.check.outputs.should_build }}
+      upstream_sha: ${{ steps.check.outputs.upstream_sha }}
+    steps:
+      - name: Get upstream latest commit
+        id: check
+        run: |
+          UPSTREAM_SHA=$(git ls-remote https://github.com/openagen/zeroclaw.git HEAD | cut -f1)
+          echo "upstream_sha=${UPSTREAM_SHA}" >> "$GITHUB_OUTPUT"
+
+          # For workflow_dispatch, always build
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "should_build=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          # For scheduled runs, compare with last built commit
+          LAST_SHA=""
+          {
+            LAST_SHA=$(gh api "repos/${{ github.repository }}/releases/latest" --jq '.body' 2>/dev/null | grep -oP 'Upstream commit: \K[a-f0-9]+' || true)
+          } || true
+
+          if [ "$UPSTREAM_SHA" != "$LAST_SHA" ]; then
+            echo "should_build=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "should_build=false" >> "$GITHUB_OUTPUT"
+          fi
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  build:
+    needs: check-upstream
+    if: needs.check-upstream.outputs.should_build == 'true'
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential pkg-config libssl-dev
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Clone ZeroClaw
+        run: git clone --depth 1 https://github.com/openagen/zeroclaw.git
+
+      - name: Cache cargo registry & build
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            zeroclaw/target
+          key: ${{ runner.os }}-cargo-${{ needs.check-upstream.outputs.upstream_sha }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
+
+      - name: Build release binary
+        working-directory: zeroclaw
+        run: cargo build --release --locked
+
+      - name: Prepare artifact
+        run: |
+          mkdir -p artifact
+          cp zeroclaw/target/release/zeroclaw artifact/ 2>/dev/null || true
+          # If the binary name differs, copy whatever executables were built
+          find zeroclaw/target/release -maxdepth 1 -type f -executable ! -name '*.d' -exec cp {} artifact/ \;
+          ls -lh artifact/
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: zeroclaw-linux-x86_64
+          path: artifact/
+
+      - name: Create release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: build-${{ github.run_number }}
+          name: "ZeroClaw Build #${{ github.run_number }}"
+          body: |
+            Automated build from upstream [openagen/zeroclaw](https://github.com/openagen/zeroclaw)
+
+            Upstream commit: ${{ needs.check-upstream.outputs.upstream_sha }}
+            Target: linux-x86_64 (Ubuntu 24.04)
+          files: artifact/*
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
